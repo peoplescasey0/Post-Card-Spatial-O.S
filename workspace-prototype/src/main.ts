@@ -5811,15 +5811,27 @@ function updateGuestDialogCopy(): void {
         : (targetRunning ? "⟳ Reboot Linux" : "Boot this card");
 }
 
+export function resolveGuestDisplayUrl(
+  websocketPort: number,
+  cardId: string,
+  loc: Pick<Location, "hostname" | "host" | "protocol"> = window.location,
+): string {
+  const wsProtocol = loc.protocol === "https:" ? "wss:" : "ws:";
+  const host = loc.hostname || "127.0.0.1";
+  const isLocal = host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]";
+  if (isLocal) {
+    return `${wsProtocol}//${host}:${websocketPort}`;
+  }
+  return `${wsProtocol}//${loc.host}/api/guest/display/${encodeURIComponent(cardId)}`;
+}
+
 function connectGuestDisplay(websocketPort: number, cardId: string): void {
   if (guestRfb) guestRfb.disconnect();
   guestDisplayElement.replaceChildren();
   displayedGuestCardId = cardId;
   setGuestState(`Connecting to the ${guestTargetOs} display…`);
   clearGuestError();
-  const wsHost = window.location.hostname || "127.0.0.1";
-  const wsProtocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-  const rfb = new RFB(guestDisplayElement, `${wsProtocol}//${wsHost}:${websocketPort}`);
+  const rfb = new RFB(guestDisplayElement, resolveGuestDisplayUrl(websocketPort, cardId));
   rfb.viewOnly = false;
   rfb.scaleViewport = true;
   rfb.resizeSession = true;

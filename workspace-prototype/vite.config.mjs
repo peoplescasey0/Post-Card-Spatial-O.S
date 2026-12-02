@@ -23,15 +23,19 @@ export default defineConfig(({ mode }) => {
         configureServer(server) {
           const guestApi = createGuestApi();
           server.middlewares.use(guestApi);
-          server.httpServer?.on("upgrade", (req, socket) => {
-            guestApi.handleUpgrade?.(req, socket);
+          server.httpServer?.on("upgrade", (req, socket, head) => {
+            if (!guestApi.handleDisplayUpgrade?.(req, socket, head)) {
+              guestApi.handleUpgrade?.(req, socket);
+            }
           });
         },
         configurePreviewServer(server) {
           const guestApi = createGuestApi();
           server.middlewares.use(guestApi);
-          server.httpServer?.on("upgrade", (req, socket) => {
-            guestApi.handleUpgrade?.(req, socket);
+          server.httpServer?.on("upgrade", (req, socket, head) => {
+            if (!guestApi.handleDisplayUpgrade?.(req, socket, head)) {
+              guestApi.handleUpgrade?.(req, socket);
+            }
           });
         },
       },

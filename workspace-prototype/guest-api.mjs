@@ -116,6 +116,30 @@ function isLoopback(address) {
   return address === "::1";
 }
 
+export function isPrivateLan(address) {
+  if (!address) return false;
+  let clean = String(address).trim().toLowerCase();
+  if (clean.startsWith("::ffff:")) clean = clean.slice(7);
+  if (isIP(clean) === 4) {
+    const parts = clean.split(".").map(Number);
+    if (parts[0] === 10) return true;
+    if (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) return true;
+    if (parts[0] === 192 && parts[1] === 168) return true;
+    if (parts[0] === 169 && parts[1] === 254) return true;
+    return false;
+  }
+  if (isIP(clean) === 6) {
+    return clean.startsWith("fe80:") || clean.startsWith("fc") || clean.startsWith("fd");
+  }
+  return false;
+}
+
+export function isAllowedGuestClient(address, lanAccessEnabled = process.env.POSTCARD_LAN_ACCESS === "1") {
+  if (isLoopback(address)) return true;
+  if (lanAccessEnabled && isPrivateLan(address)) return true;
+  return false;
+}
+
 function sendJson(response, status, body) {
   response.writeHead(status, {
     "content-type": "application/json; charset=utf-8",
@@ -3416,8 +3440,8 @@ export function createGuestApi(options = {}) {
     const isNetworkPlaneRoute =
       (request.method === "POST" && url.pathname === "/api/guest/paper-plane/inbox") ||
       (request.method === "GET" && url.pathname === "/api/guest/paper-plane/catch");
-    if (!isNetworkPlaneRoute && !isLoopback(request.socket.remoteAddress)) {
-      sendJson(response, 403, { error: "Guest controls are available only from this computer." });
+    if (!isNetworkPlaneRoute && !isAllowedGuestClient(request.socket.remoteAddress)) {
+      sendJson(response, 403, { error: "Guest controls are available only from this computer (or private LAN in dev:lan mode)." });
       return;
     }
 
@@ -3900,8 +3924,71 @@ export function createGuestApi(options = {}) {
       sendJson(response, statusCode, { error: message });
     }
   };
+  const handleDisplayUpgrade = (request, socket, head) => {
+    const url = new URL(request.url ?? "/", "http://localhost");
+    const match = /^\/api\/guest\/display\/([a-z0-9][a-z0-9_-]{0,63})$/.exec(url.pathname);
+    if (!match) return false;
+
+    const cardId = match[1];
+    if (!isAllowedGuestClient(request.socket?.remoteAddress)) {
+      socket.destroy();
+      return true;
+    }
+
+    let targetGuest = null;
+    for (const guest of guests.values()) {
+      if (guest.cardId === cardId) {
+        normalizeGuestState(guest);
+        if ((guest.phase === "running" || guest.phase === "starting") && guest.ports?.websocketPort) {
+          targetGuest = guest;
+          break;
+        }
+      }
+    }
+    if (!targetGuest) {
+      socket.destroy();
+      return true;
+    }
+
+    const upstreamPort = targetGuest.ports.websocketPort;
+    const upstream = createConnection({ host: "127.0.0.1", port: upstreamPort });
+    upstream.once("error", () => {
+      socket.destroy();
+    });
+    socket.once("error", () => {
+      upstream.destroy();
+    });
+    upstream.once("connect", () => {
+      const headerLines = [`GET / HTTP/1.1`, `Host: 127.0.0.1:${upstreamPort}`];
+      const rawHeaders = request.rawHeaders ?? [];
+      for (let i = 0; i + 1 < rawHeaders.length; i += 2) {
+        const key = rawHeaders[i];
+        const value = rawHeaders[i + 1];
+        if (key.toLowerCase() === "host") continue;
+        headerLines.push(`${key}: ${value}`);
+      }
+      upstream.write(`${headerLines.join("\r\n")}\r\n\r\n`);
+      if (head && head.length > 0) upstream.write(head);
+      upstream.pipe(socket);
+      socket.pipe(upstream);
+    });
+    return true;
+  };
+
+  const registerTestGuest = (cardId, ports, os = LINUX_OS) => {
+    guests.set(guestKey(os, cardId), {
+      cardId,
+      os,
+      phase: "running",
+      bootMode: "disk",
+      ports,
+    });
+  };
+
   return Object.assign(middleware, {
     handleUpgrade: handleTelemetryUpgrade,
+    handleDisplayUpgrade,
+    registerTestGuest,
     broadcastTelemetry,
     buildTelemetryPacket,
   });
