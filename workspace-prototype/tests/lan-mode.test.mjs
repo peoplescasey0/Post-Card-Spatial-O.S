@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { createConnection } from "node:net";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
+import ts from "typescript";
 import { createGuestApi, isAllowedGuestClient, isPrivateLan } from "../guest-api.mjs";
 
 test("isPrivateLan and isAllowedGuestClient enforce opt-in private-only LAN access", () => {
@@ -105,4 +106,79 @@ test("display WebSocket proxy upgrades running card to loopback upstream and dro
     else process.env.POSTCARD_VM_DATA = prevData;
     await rm(tempDir, { recursive: true, force: true });
   }
+});
+
+test("phone pairing issues scoped sessionId and /ws/phone upgrades with HELLO envelope", async () => {
+  const tempDir = await mkdtemp(path.join(os.tmpdir(), "postcard-phone-pair-"));
+  const prevData = process.env.POSTCARD_VM_DATA;
+  process.env.POSTCARD_VM_DATA = tempDir;
+
+  const guestApi = createGuestApi();
+  const server = createServer(guestApi);
+  server.on("upgrade", (req, socket) => {
+    if (!guestApi.handlePhoneUpgrade(req, socket)) {
+      socket.destroy();
+    }
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = server.address().port;
+
+  try {
+    const pairRes = await fetch(`http://127.0.0.1:${port}/api/phone/pair`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ scope: "SCOPE_ADMIN" }),
+    });
+    assert.equal(pairRes.status, 200);
+    const pair = await pairRes.json();
+    assert.equal(pair.scope, "SCOPE_ADMIN");
+    assert.ok(pair.sessionId);
+
+    const helloText = await new Promise((resolve, reject) => {
+      const sock = createConnection({ host: "127.0.0.1", port });
+      let raw = "";
+      sock.on("connect", () => {
+        sock.write(
+          `GET /ws/phone?sessionId=${pair.sessionId} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n`,
+        );
+      });
+      sock.on("data", (chunk) => {
+        raw += chunk.toString("latin1");
+        if (raw.includes("HELLO")) {
+          sock.destroy();
+          resolve(raw);
+        }
+      });
+      sock.on("error", reject);
+    });
+    assert.match(helloText, /101 Switching Protocols/);
+    assert.match(helloText, /"type":"HELLO"/);
+
+    const revokeRes = await fetch(`http://127.0.0.1:${port}/api/phone/revoke`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ sessionId: pair.sessionId }),
+    });
+    assert.equal(revokeRes.status, 200);
+    assert.equal((await revokeRes.json()).revoked, true);
+  } finally {
+    server.closeAllConnections?.();
+    if (server.listening) await new Promise((resolve) => server.close(() => resolve()));
+    if (prevData === undefined) delete process.env.POSTCARD_VM_DATA;
+    else process.env.POSTCARD_VM_DATA = prevData;
+    await rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("pocket-node helpers parse smart clipboard OTP/SSH keys and compute haptic detents", async () => {
+  const source = await readFile(new URL("../src/pocket-node.ts", import.meta.url), "utf8");
+  const { outputText } = ts.transpileModule(source, {
+    compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+  });
+  const mod = await import(`data:text/javascript;base64,${Buffer.from(outputText).toString("base64")}`);
+  assert.deepEqual(mod.parseSmartClipboardText("Code: 482910"), { kind: "otp", value: "482910", label: "OTP 482910" });
+  assert.equal(mod.parseSmartClipboardText("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest user@phone")?.kind, "ssh-key");
+  assert.equal(mod.parseSmartClipboardText("https://192.168.1.10:5173")?.kind, "url");
+  assert.deepEqual(mod.computeHapticDetent(52, 48), { snapped: true, remainder: 4 });
+  assert.deepEqual(mod.computeHapticDetent(20, 48), { snapped: false, remainder: 20 });
 });

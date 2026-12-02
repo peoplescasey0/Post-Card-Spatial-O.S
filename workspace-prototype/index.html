@@ -4,6 +4,7 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="theme-color" content="#0b1020" />
+    <link rel="manifest" href="/manifest.webmanifest" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <link rel="apple-touch-icon" href="/company-logo.png" />
     <meta
@@ -250,6 +251,7 @@
           <button class="mode-pill" id="secure-room-button" type="button" aria-pressed="false" title="Secure Now (hide live screens) · Shift+Click or Ctrl+Shift+L for Lockdown">🔒 SECURE NOW</button>
           <button class="mode-pill" id="journal-button" type="button" title="View Action Journal &amp; Fork Card">📜 JOURNAL</button>
           <button class="mode-pill" id="instrument-panel-button" type="button" title="Flat List, Disk Ledger &amp; Readiness Check">📊 DECK</button>
+          <button class="mode-pill" id="phone-pair-button" type="button" title="Pair Phone / Pocket Node over LAN">📱 PHONE</button>
           <button class="mode-pill manual-pill" id="help-button" type="button" aria-label="Open User Manual" title="Open Post Card OS User Manual (?)">📖 USER MANUAL</button>
           <!-- Studio Theme Selector Pulldown -->
           <details class="pulldown studio-theme-pulldown" id="studio-theme-pulldown">
@@ -1412,6 +1414,43 @@
       </div>
       <ul class="bin-card-list" id="instrument-card-list"></ul>
     </dialog>
+    <dialog class="bin-dialog" id="phone-pair-dialog" aria-label="Pair Phone / Pocket Node">
+      <div class="dialog-header">
+        <div>
+          <p class="dialog-eyebrow">POCKET NODE · SCOPED LAN HANDSHAKE</p>
+          <h2>Pair Phone</h2>
+        </div>
+        <button class="dialog-close" id="phone-pair-close-btn" type="button" aria-label="Close Phone Pairing">×</button>
+      </div>
+      <p class="dialog-description">Generate a scoped ephemeral pairing link to connect a phone over local Wi-Fi (<code>npm run dev:lan</code>).</p>
+      <div style="display:flex;gap:8px;align-items:center;margin-top:12px;flex-wrap:wrap;">
+        <select id="phone-pair-scope" style="padding:7px 10px;border-radius:6px;border:1px solid rgba(148,173,210,0.3);background:#0c1322;color:#eef3ff;">
+          <option value="SCOPE_ADMIN">SCOPE_ADMIN (Full Control)</option>
+          <option value="SCOPE_VIEWER">SCOPE_VIEWER (Read-Only)</option>
+          <option value="SCOPE_DROP_ONLY">SCOPE_DROP_ONLY (File Drop Only)</option>
+        </select>
+        <button class="mode-pill" id="phone-pair-generate-btn" type="button">🔑 Generate Link</button>
+      </div>
+      <div id="phone-pair-result" class="bin-empty" style="margin-top:12px;word-break:break-all;">Click Generate Link to create a 12h pairing session.</div>
+    </dialog>
+    <section class="pocket-deck" id="pocket-deck" hidden aria-label="Pocket Node Tactile Deck">
+      <div class="pocket-deck-header">
+        <strong>📱 POCKET NODE</strong>
+        <button class="mode-pill" id="pocket-lockdown-btn" type="button">🚨 LOCKDOWN</button>
+      </div>
+      <div class="pocket-trackpad" id="pocket-trackpad" tabindex="0" aria-label="3D Turntable Trackpad">
+        Swipe horizontally to spin 3D carousel · Stylus supported
+        <small id="pocket-stylus-status"></small>
+      </div>
+      <div class="pocket-row">
+        <input id="pocket-drop-file" type="file" style="flex:1;min-width:120px;font-size:12px;" />
+        <button class="mode-pill" id="pocket-drop-send" type="button">✈ Fling to Card</button>
+      </div>
+      <div class="pocket-row">
+        <input id="pocket-clip-input" type="text" placeholder="OTP code, SSH key, or snippet…" style="flex:1;min-width:120px;padding:7px 10px;border-radius:6px;border:1px solid rgba(148,173,210,0.3);background:#0c1322;color:#eef3ff;" />
+        <button class="mode-pill" id="pocket-clip-inject" type="button">⚡ Inject</button>
+      </div>
+    </section>
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>

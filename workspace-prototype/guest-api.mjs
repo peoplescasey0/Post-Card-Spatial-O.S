@@ -1,6 +1,6 @@
 import { execFile, execFileSync, execSync, spawn } from "node:child_process";
 import { createConnection, isIP } from "node:net";
-import { availableParallelism } from "node:os";
+import { availableParallelism, networkInterfaces } from "node:os";
 import { createHash, randomUUID } from "node:crypto";
 import { promisify } from "node:util";
 import { access, copyFile, lstat, mkdir, open, readdir, readFile, realpath, rename, rm, stat, statfs, writeFile } from "node:fs/promises";
@@ -867,6 +867,45 @@ export function createGuestApi(options = {}) {
   const windowsTpmDirectory = path.join(dataDirectory, "windows", "tpm");
   const stateWarnings = new Map();
   let lockdownActive = false;
+  const phoneSessions = new Map();
+  const phoneSockets = new Set();
+
+  function decodeWebSocketTextFrames(buffer) {
+    const messages = [];
+    let offset = 0;
+    while (offset + 2 <= buffer.length) {
+      const byte1 = buffer[offset];
+      const byte2 = buffer[offset + 1];
+      const opcode = byte1 & 0x0f;
+      const masked = (byte2 & 0x80) !== 0;
+      let length = byte2 & 0x7f;
+      let headerLen = 2;
+      if (length === 126) {
+        if (offset + 4 > buffer.length) break;
+        length = buffer.readUInt16BE(offset + 2);
+        headerLen = 4;
+      } else if (length === 127) {
+        break;
+      }
+      const maskOffset = offset + headerLen;
+      const payloadOffset = maskOffset + (masked ? 4 : 0);
+      if (payloadOffset + length > buffer.length) break;
+      const payload = Buffer.allocUnsafe(length);
+      if (masked) {
+        const mask = buffer.subarray(maskOffset, maskOffset + 4);
+        for (let i = 0; i < length; i += 1) {
+          payload[i] = buffer[payloadOffset + i] ^ mask[i % 4];
+        }
+      } else {
+        buffer.copy(payload, 0, payloadOffset, payloadOffset + length);
+      }
+      if (opcode === 0x1) {
+        messages.push(payload.toString("utf8"));
+      }
+      offset = payloadOffset + length;
+    }
+    return messages;
+  }
 
   async function writeJsonAtomic(filePath, value) {
     const directory = path.dirname(filePath);
@@ -3432,8 +3471,57 @@ export function createGuestApi(options = {}) {
     // They are handled before the loopback gate on purpose: a front door that is
     // only reachable from inside the house is not a front door.
     if (!sharePublisher && (await shareLinks.handle(request, response, url))) return;
-    if (!url.pathname.startsWith("/api/guest/")) {
+    if (!url.pathname.startsWith("/api/guest/") && !url.pathname.startsWith("/api/phone/")) {
       next();
+      return;
+    }
+
+    if (url.pathname.startsWith("/api/phone/")) {
+      if (!isLoopback(request.socket.remoteAddress)) {
+        sendJson(response, 403, { error: "Phone pairing management is loopback-only." });
+        return;
+      }
+      try {
+        if (request.method === "POST" && url.pathname === "/api/phone/pair") {
+          const body = await readJson(request).catch(() => ({}));
+          const scope =
+            body?.scope === "SCOPE_VIEWER" || body?.scope === "SCOPE_DROP_ONLY"
+              ? body.scope
+              : "SCOPE_ADMIN";
+          const sessionId = randomUUID();
+          const now = Date.now();
+          const expiresAt = new Date(now + 12 * 3600_000).toISOString();
+          phoneSessions.set(sessionId, { sessionId, scope, createdAt: new Date(now).toISOString(), expiresAt });
+          const lanIps = [];
+          for (const entries of Object.values(networkInterfaces())) {
+            for (const entry of entries ?? []) {
+              if (entry.family === "IPv4" && !entry.internal) lanIps.push(entry.address);
+            }
+          }
+          const port = request.headers.host?.split(":")[1] ?? "5173";
+          const lanUrls = lanIps.map((ip) => `http://${ip}:${port}/?phoneSession=${sessionId}`);
+          sendJson(response, 200, { sessionId, scope, expiresAt, lanUrls, wsPath: `/ws/phone?sessionId=${sessionId}` });
+          return;
+        }
+        if (request.method === "GET" && url.pathname === "/api/phone/sessions") {
+          sendJson(response, 200, { sessions: [...phoneSessions.values()] });
+          return;
+        }
+        if (request.method === "POST" && url.pathname === "/api/phone/revoke") {
+          const body = await readJson(request);
+          const id = typeof body?.sessionId === "string" ? body.sessionId : "";
+          phoneSessions.delete(id);
+          for (const peer of phoneSockets) {
+            if (peer.sessionId === id) peer.socket.destroy();
+          }
+          sendJson(response, 200, { revoked: true, sessionId: id });
+          return;
+        }
+        sendJson(response, 404, { error: "Unknown phone API endpoint." });
+      } catch (error) {
+        const statusCode = error instanceof GuestApiError ? error.status : 500;
+        sendJson(response, statusCode, { error: error.message });
+      }
       return;
     }
 
@@ -3930,6 +4018,8 @@ export function createGuestApi(options = {}) {
     if (!match) return false;
 
     const cardId = match[1];
+    const rawMode = url.searchParams.get("mode") ?? "full";
+    const displayMode = rawMode === "thumb" || rawMode === "ocr" ? rawMode : "full";
     if (!isAllowedGuestClient(request.socket?.remoteAddress)) {
       socket.destroy();
       return true;
@@ -3959,7 +4049,11 @@ export function createGuestApi(options = {}) {
       upstream.destroy();
     });
     upstream.once("connect", () => {
-      const headerLines = [`GET / HTTP/1.1`, `Host: 127.0.0.1:${upstreamPort}`];
+      const headerLines = [
+        `GET / HTTP/1.1`,
+        `Host: 127.0.0.1:${upstreamPort}`,
+        `X-PostCard-Display-Mode: ${displayMode}`,
+      ];
       const rawHeaders = request.rawHeaders ?? [];
       for (let i = 0; i + 1 < rawHeaders.length; i += 2) {
         const key = rawHeaders[i];
@@ -3985,9 +4079,117 @@ export function createGuestApi(options = {}) {
     });
   };
 
+  const handlePhoneUpgrade = (request, socket) => {
+    let url;
+    try {
+      url = new URL(request.url ?? "/", "http://localhost");
+    } catch {
+      return false;
+    }
+    if (url.pathname !== "/ws/phone") return false;
+    if (!isAllowedGuestClient(request.socket?.remoteAddress)) {
+      socket.destroy();
+      return true;
+    }
+    const role = url.searchParams.get("role");
+    const sessionId = url.searchParams.get("sessionId") ?? "";
+    let scope = "SCOPE_ADMIN";
+    if (role === "studio" && isLoopback(request.socket?.remoteAddress)) {
+      scope = "SCOPE_ADMIN";
+    } else {
+      const session = phoneSessions.get(sessionId);
+      if (!session || Date.parse(session.expiresAt) <= Date.now()) {
+        socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
+        socket.destroy();
+        return true;
+      }
+      scope = session.scope;
+    }
+    const key = request.headers["sec-websocket-key"];
+    if (!key || typeof key !== "string") {
+      socket.write("HTTP/1.1 400 Bad Request\r\n\r\n");
+      socket.destroy();
+      return true;
+    }
+    const accept = createHash("sha1").update(key + WS_GUID).digest("base64");
+    socket.write(
+      [
+        "HTTP/1.1 101 Switching Protocols",
+        "Upgrade: websocket",
+        "Connection: Upgrade",
+        `Sec-WebSocket-Accept: ${accept}`,
+        "\r\n",
+      ].join("\r\n"),
+    );
+    const peer = { socket, sessionId: sessionId || "studio", scope, proximityArmed: false };
+    phoneSockets.add(peer);
+    socket.write(
+      encodeWebSocketTextFrame(
+        JSON.stringify({
+          v: 1,
+          ts: Date.now(),
+          sessionId: peer.sessionId,
+          scope,
+          channel: "telemetry",
+          type: "HELLO",
+          payload: { lockdownActive },
+        }),
+      ),
+    );
+    socket.on("data", (chunk) => {
+      for (const text of decodeWebSocketTextFrames(chunk)) {
+        try {
+          const msg = JSON.parse(text);
+          if (!msg || typeof msg !== "object" || typeof msg.type !== "string") continue;
+          if (scope !== "SCOPE_ADMIN" && (msg.channel === "spatial" || msg.channel === "security")) {
+            continue;
+          }
+          if (scope === "SCOPE_ADMIN" && msg.type === "ARM_PROXIMITY") {
+            peer.proximityArmed = Boolean(msg.payload?.armed !== false);
+          }
+          if (scope === "SCOPE_ADMIN" && msg.type === "PANIC_FREEZE") {
+            lockdownActive = true;
+            void Promise.allSettled(activeGuests().map((g) => stop(g.cardId, g.os ?? LINUX_OS, true)));
+            void appendJournalEntry({ actor: "phone", action: "panic-freeze", outcome: "ok", detail: peer.sessionId });
+          }
+          const envelope = encodeWebSocketTextFrame(
+            JSON.stringify({
+              v: 1,
+              ts: Date.now(),
+              sessionId: peer.sessionId,
+              scope,
+              channel: msg.channel ?? "telemetry",
+              type: msg.type,
+              cardId: msg.cardId ?? "",
+              payload: msg.payload ?? {},
+            }),
+          );
+          for (const target of phoneSockets) {
+            if (target !== peer && !target.socket.destroyed && target.socket.writable) {
+              target.socket.write(envelope);
+            }
+          }
+        } catch {
+          // Ignore malformed envelopes.
+        }
+      }
+    });
+    const onDisconnect = () => {
+      phoneSockets.delete(peer);
+      if (peer.proximityArmed && !lockdownActive) {
+        lockdownActive = true;
+        void appendJournalEntry({ actor: "phone", action: "auto-lockdown-proximity", outcome: "ok", detail: peer.sessionId });
+      }
+    };
+    socket.on("close", onDisconnect);
+    socket.on("error", onDisconnect);
+    return true;
+  };
+
   return Object.assign(middleware, {
     handleUpgrade: handleTelemetryUpgrade,
     handleDisplayUpgrade,
+    handlePhoneUpgrade,
     registerTestGuest,
     broadcastTelemetry,
     buildTelemetryPacket,

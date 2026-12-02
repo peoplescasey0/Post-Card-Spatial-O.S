@@ -28,6 +28,7 @@ import {
   type ButlerContext,
   type ButlerPlaybook,
 } from "./butler";
+import { initPocketNodeOverlay } from "./pocket-node";
 import { BLUEPRINTS } from "./blueprints";
 import { createFreeplaneTutorialMindMap, stringifyFreeplaneMap } from "./freeplane-engine";
 import {
@@ -5815,6 +5816,7 @@ export function resolveGuestDisplayUrl(
   websocketPort: number,
   cardId: string,
   loc: Pick<Location, "hostname" | "host" | "protocol"> = window.location,
+  mode: "full" | "thumb" | "ocr" = "full",
 ): string {
   const wsProtocol = loc.protocol === "https:" ? "wss:" : "ws:";
   const host = loc.hostname || "127.0.0.1";
@@ -5822,7 +5824,8 @@ export function resolveGuestDisplayUrl(
   if (isLocal) {
     return `${wsProtocol}//${host}:${websocketPort}`;
   }
-  return `${wsProtocol}//${loc.host}/api/guest/display/${encodeURIComponent(cardId)}`;
+  const suffix = mode !== "full" ? `?mode=${mode}` : "";
+  return `${wsProtocol}//${loc.host}/api/guest/display/${encodeURIComponent(cardId)}${suffix}`;
 }
 
 function connectGuestDisplay(websocketPort: number, cardId: string): void {
@@ -9100,6 +9103,7 @@ function getPaletteCommands(): PaletteCommand[] {
     { id: "manual", label: "Open User Manual", hint: "?", run: () => { if (helpDialog && !helpDialog.open) helpDialog.showModal(); } },
     { id: "journal", label: "Open Action Journal", hint: "Audit", run: () => { void openActionJournalDialog(); } },
     { id: "deck", label: "Open Flat Deck, Disk Ledger & Readiness", hint: "Access", run: () => { void openInstrumentDialog(); } },
+    { id: "phone-pair", label: "Pair Phone / Pocket Node", hint: "LAN QR", run: () => { if (phonePairDialog && !phonePairDialog.open) phonePairDialog.showModal(); } },
     { id: "room-pixel", label: "Room · Pixel Studio", hint: "3D Environment", run: () => applyRoomEnvironment("pixel-studio") },
     { id: "room-sunset", label: "Room · Sunset Amber Library", hint: "3D Environment", run: () => applyRoomEnvironment("sunset-library") },
     { id: "room-forest", label: "Room · Forest Emerald", hint: "3D Environment", run: () => applyRoomEnvironment("forest-emerald") },
@@ -9381,6 +9385,102 @@ instrumentShareSave?.addEventListener("click", () => {
     })
     .catch(reportGuestError);
 });
+
+const phonePairDialog = document.querySelector<HTMLDialogElement>("#phone-pair-dialog");
+const phonePairButton = document.querySelector<HTMLButtonElement>("#phone-pair-button");
+const phonePairCloseBtn = document.querySelector<HTMLButtonElement>("#phone-pair-close-btn");
+const phonePairScopeSelect = document.querySelector<HTMLSelectElement>("#phone-pair-scope");
+const phonePairGenerateBtn = document.querySelector<HTMLButtonElement>("#phone-pair-generate-btn");
+const phonePairResult = document.querySelector<HTMLElement>("#phone-pair-result");
+
+phonePairButton?.addEventListener("click", () => {
+  if (phonePairDialog && !phonePairDialog.open) phonePairDialog.showModal();
+});
+phonePairCloseBtn?.addEventListener("click", () => phonePairDialog?.close());
+phonePairDialog?.addEventListener("click", (event) => {
+  if (event.target === phonePairDialog) phonePairDialog.close();
+});
+phonePairGenerateBtn?.addEventListener("click", () => {
+  const scope = phonePairScopeSelect?.value || "SCOPE_ADMIN";
+  void fetch("/api/phone/pair", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ scope }),
+  })
+    .then(async (res) => {
+      const data = (await res.json()) as { sessionId?: string; scope?: string; lanUrls?: string[]; error?: string };
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      if (phonePairResult) {
+        const primaryUrl = data.lanUrls?.[0] ?? `${window.location.origin}/?phoneSession=${data.sessionId}`;
+        phonePairResult.textContent = `Scope: ${data.scope} · URL: ${primaryUrl}`;
+      }
+    })
+    .catch((err) => {
+      if (phonePairResult) phonePairResult.textContent = err instanceof Error ? err.message : "Pairing failed.";
+    });
+});
+
+if (typeof navigator !== "undefined" && "serviceWorker" in navigator) {
+  void navigator.serviceWorker.register("/sw.js").catch(() => undefined);
+}
+
+function initPhoneWsBridge(): void {
+  let activePhoneWs: WebSocket | null = null;
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const phoneSession = params.get("phoneSession");
+    const wsProtocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+    const host = window.location.hostname || "127.0.0.1";
+    const isLocal = host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]";
+    const wsUrl = phoneSession
+      ? `${wsProtocol}//${window.location.host}/ws/phone?sessionId=${encodeURIComponent(phoneSession)}`
+      : isLocal
+        ? `${wsProtocol}//${window.location.host}/ws/phone?role=studio`
+        : "";
+    if (wsUrl) {
+      const ws = new WebSocket(wsUrl);
+      activePhoneWs = ws;
+      ws.onmessage = (event) => {
+        try {
+          const msg = JSON.parse(String(event.data)) as { type?: string; payload?: Record<string, unknown> };
+          if (msg.type === "TURNTABLE_IMPULSE" && typeof msg.payload?.vx === "number") {
+            targetTurntableAngle += msg.payload.vx * 0.004;
+          } else if (msg.type === "LOCKDOWN_SET") {
+            setRoomSecurityMode(msg.payload?.enabled ? "lockdown" : "open", true);
+          }
+        } catch {
+          // Ignore malformed envelopes.
+        }
+      };
+    }
+  } catch {
+    // Ignore when WebSocket is unavailable.
+  }
+
+  initPocketNodeOverlay({
+    getSelectedCardId: () => selectedCard?.id ?? cards[0]?.id ?? "linux",
+    sendPhoneEnvelope: (envelope) => {
+      if (activePhoneWs && activePhoneWs.readyState === WebSocket.OPEN) {
+        activePhoneWs.send(JSON.stringify({ v: 1, ts: Date.now(), ...envelope }));
+      }
+    },
+    onLocalLockdownToggle: () => {
+      const next = roomSecurityMode === "lockdown" ? "open" : "lockdown";
+      setRoomSecurityMode(next, true);
+      if (activePhoneWs && activePhoneWs.readyState === WebSocket.OPEN) {
+        activePhoneWs.send(JSON.stringify({
+          v: 1,
+          ts: Date.now(),
+          channel: "security",
+          type: "LOCKDOWN_SET",
+          payload: { enabled: next === "lockdown" },
+        }));
+      }
+    },
+    onStatusToast: (msg) => showToast(msg),
+  });
+}
+initPhoneWsBridge();
 
 initCommercialEditions();
 initKernelTelemetryBridge();
