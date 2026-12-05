@@ -46,14 +46,27 @@ multiboot2_header_start:
     .long 8
 multiboot2_header_end:
 
+    /* Multiboot1 Header (for direct QEMU -kernel boot; 4-byte aligned, within first 8 KiB) */
+    .align 4
+multiboot1_header_start:
+    .long 0x1badb002                /* Multiboot1 magic */
+    .long 0x00000003                /* flags: page-align modules + mem info */
+    .long -(0x1badb002 + 0x00000003) /* checksum */
+multiboot1_header_end:
+
     .code32
     .global entry32
 entry32:
     cli
     cld
 
-    /* Preserve Multiboot2 magic (eax) and boot info physical address (ebx) */
+    /* Preserve Multiboot2 boot info pointer ONLY when magic == 0x36d76289;
+       for Multiboot1 (0x2badb002), pass 0 so parse_multiboot2_info falls back cleanly. */
+    xor esi, esi
+    cmp eax, 0x36d76289
+    jne 1f
     mov esi, ebx
+1:
 
     /* 1. Zero the ENTIRE .bss section (__bss_start .. __bss_end) first!
           On real Dell Latitude 3120 UEFI hardware, physical DRAM contains

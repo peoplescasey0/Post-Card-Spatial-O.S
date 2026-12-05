@@ -869,6 +869,8 @@ export function createGuestApi(options = {}) {
   let lockdownActive = false;
   const phoneSessions = new Map();
   const phoneSockets = new Set();
+  const mcpPendingGates = new Map();
+  const reversePhoneFrames = new Map();
 
   function decodeWebSocketTextFrames(buffer) {
     const messages = [];
@@ -899,7 +901,9 @@ export function createGuestApi(options = {}) {
       } else {
         buffer.copy(payload, 0, payloadOffset, payloadOffset + length);
       }
-      if (opcode === 0x1) {
+      if (opcode === 0x8) {
+        messages.push("__WS_CLOSE__");
+      } else if (opcode === 0x1) {
         messages.push(payload.toString("utf8"));
       }
       offset = payloadOffset + length;
@@ -3448,6 +3452,24 @@ export function createGuestApi(options = {}) {
       .trim()
       .slice(-2000);
 
+    if (phoneSockets.size > 0) {
+      const serialFrame = encodeWebSocketTextFrame(
+        JSON.stringify({
+          v: 1,
+          ts: Date.now(),
+          sessionId: "host",
+          scope: "SCOPE_ADMIN",
+          channel: "telemetry",
+          type: "SERIAL_RAW",
+          cardId,
+          payload: { command: cleanCmd, output },
+        }),
+      );
+      for (const peer of phoneSockets) {
+        if (!peer.socket.destroyed && peer.socket.writable) peer.socket.write(serialFrame);
+      }
+    }
+
     const currentStatus = await status();
     return {
       ...currentStatus,
@@ -3488,10 +3510,14 @@ export function createGuestApi(options = {}) {
             body?.scope === "SCOPE_VIEWER" || body?.scope === "SCOPE_DROP_ONLY"
               ? body.scope
               : "SCOPE_ADMIN";
+          const role =
+            body?.role === "monitor" || body?.role === "workbench"
+              ? body.role
+              : "primary";
           const sessionId = randomUUID();
           const now = Date.now();
           const expiresAt = new Date(now + 12 * 3600_000).toISOString();
-          phoneSessions.set(sessionId, { sessionId, scope, createdAt: new Date(now).toISOString(), expiresAt });
+          phoneSessions.set(sessionId, { sessionId, scope, role, createdAt: new Date(now).toISOString(), expiresAt });
           const lanIps = [];
           for (const entries of Object.values(networkInterfaces())) {
             for (const entry of entries ?? []) {
@@ -3500,11 +3526,61 @@ export function createGuestApi(options = {}) {
           }
           const port = request.headers.host?.split(":")[1] ?? "5173";
           const lanUrls = lanIps.map((ip) => `http://${ip}:${port}/?phoneSession=${sessionId}`);
-          sendJson(response, 200, { sessionId, scope, expiresAt, lanUrls, wsPath: `/ws/phone?sessionId=${sessionId}` });
+          sendJson(response, 200, { sessionId, scope, role, expiresAt, lanUrls, wsPath: `/ws/phone?sessionId=${sessionId}` });
           return;
         }
         if (request.method === "GET" && url.pathname === "/api/phone/sessions") {
           sendJson(response, 200, { sessions: [...phoneSessions.values()] });
+          return;
+        }
+        if (request.method === "POST" && url.pathname === "/api/phone/mcp-gate") {
+          const body = await readJson(request);
+          const tool = typeof body?.tool === "string" ? body.tool.slice(0, 64) : "unknown";
+          const cardId = typeof body?.cardId === "string" ? body.cardId.slice(0, 64) : "";
+          const summary = typeof body?.summary === "string" ? body.summary.slice(0, 240) : tool;
+          const timeoutMs = Math.min(30_000, Math.max(50, Number(body?.timeoutMs) || 15_000));
+          const gateId = randomUUID();
+          const hasAdminPhone = [...phoneSockets].some((p) => p.scope === "SCOPE_ADMIN" && p.sessionId !== "studio" && !p.socket.destroyed);
+          if (!hasAdminPhone) {
+            sendJson(response, 200, { gateId, approved: false, reason: "no-admin-phone-connected" });
+            return;
+          }
+          const decision = await new Promise((resolve) => {
+            const timer = setTimeout(() => {
+              mcpPendingGates.delete(gateId);
+              resolve({ gateId, approved: false, reason: "timeout" });
+            }, timeoutMs);
+            mcpPendingGates.set(gateId, { resolve, timer });
+            const envelope = encodeWebSocketTextFrame(
+              JSON.stringify({
+                v: 1,
+                ts: Date.now(),
+                sessionId: "host",
+                scope: "SCOPE_ADMIN",
+                channel: "seneschal",
+                type: "MCP_GATE_REQUEST",
+                cardId,
+                payload: { gateId, tool, summary },
+              }),
+            );
+            for (const peer of phoneSockets) {
+              if (peer.scope === "SCOPE_ADMIN" && !peer.socket.destroyed && peer.socket.writable) {
+                peer.socket.write(envelope);
+              }
+            }
+          });
+          await appendJournalEntry({
+            actor: "phone",
+            action: "mcp-gate",
+            cardId,
+            outcome: decision.approved ? "approved" : "denied",
+            detail: tool,
+          });
+          sendJson(response, 200, decision);
+          return;
+        }
+        if (request.method === "GET" && url.pathname === "/api/phone/reverse-frames") {
+          sendJson(response, 200, { frames: Object.fromEntries(reversePhoneFrames) });
           return;
         }
         if (request.method === "POST" && url.pathname === "/api/phone/revoke") {
@@ -4094,8 +4170,10 @@ export function createGuestApi(options = {}) {
     const role = url.searchParams.get("role");
     const sessionId = url.searchParams.get("sessionId") ?? "";
     let scope = "SCOPE_ADMIN";
+    let phoneRole = "primary";
     if (role === "studio" && isLoopback(request.socket?.remoteAddress)) {
       scope = "SCOPE_ADMIN";
+      phoneRole = "studio";
     } else {
       const session = phoneSessions.get(sessionId);
       if (!session || Date.parse(session.expiresAt) <= Date.now()) {
@@ -4104,6 +4182,7 @@ export function createGuestApi(options = {}) {
         return true;
       }
       scope = session.scope;
+      phoneRole = session.role ?? "primary";
     }
     const key = request.headers["sec-websocket-key"];
     if (!key || typeof key !== "string") {
@@ -4121,7 +4200,7 @@ export function createGuestApi(options = {}) {
         "\r\n",
       ].join("\r\n"),
     );
-    const peer = { socket, sessionId: sessionId || "studio", scope, proximityArmed: false };
+    const peer = { socket, sessionId: sessionId || "studio", scope, role: phoneRole, proximityArmed: false };
     phoneSockets.add(peer);
     socket.write(
       encodeWebSocketTextFrame(
@@ -4132,12 +4211,20 @@ export function createGuestApi(options = {}) {
           scope,
           channel: "telemetry",
           type: "HELLO",
-          payload: { lockdownActive },
+          payload: { lockdownActive, role: phoneRole },
         }),
       ),
     );
     socket.on("data", (chunk) => {
       for (const text of decodeWebSocketTextFrames(chunk)) {
+        if (text === "__WS_CLOSE__") {
+          try {
+            socket.end(Buffer.from([0x88, 0x00]));
+          } catch {
+            socket.destroy();
+          }
+          return;
+        }
         try {
           const msg = JSON.parse(text);
           if (!msg || typeof msg !== "object" || typeof msg.type !== "string") continue;
@@ -4151,6 +4238,26 @@ export function createGuestApi(options = {}) {
             lockdownActive = true;
             void Promise.allSettled(activeGuests().map((g) => stop(g.cardId, g.os ?? LINUX_OS, true)));
             void appendJournalEntry({ actor: "phone", action: "panic-freeze", outcome: "ok", detail: peer.sessionId });
+          }
+          if (scope === "SCOPE_ADMIN" && msg.type === "MCP_APPROVE" && typeof msg.payload?.gateId === "string") {
+            const pending = mcpPendingGates.get(msg.payload.gateId);
+            if (pending) {
+              clearTimeout(pending.timer);
+              mcpPendingGates.delete(msg.payload.gateId);
+              pending.resolve({
+                gateId: msg.payload.gateId,
+                approved: Boolean(msg.payload.approved),
+                reason: "phone-decision",
+              });
+            }
+          }
+          if (msg.type === "REVERSE_FRAME" && typeof msg.payload?.dataUrl === "string") {
+            reversePhoneFrames.set(peer.sessionId, {
+              sessionId: peer.sessionId,
+              role: peer.role,
+              updatedAt: new Date().toISOString(),
+              dataUrl: msg.payload.dataUrl.slice(0, 65536),
+            });
           }
           const envelope = encodeWebSocketTextFrame(
             JSON.stringify({

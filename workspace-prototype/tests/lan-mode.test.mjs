@@ -182,3 +182,76 @@ test("pocket-node helpers parse smart clipboard OTP/SSH keys and compute haptic 
   assert.deepEqual(mod.computeHapticDetent(52, 48), { snapped: true, remainder: 4 });
   assert.deepEqual(mod.computeHapticDetent(20, 48), { snapped: false, remainder: 20 });
 });
+
+test("War Room phone role, MCP approval gate, and reverse frame relay work over /ws/phone", async () => {
+  const tempDir = await mkdtemp(path.join(os.tmpdir(), "postcard-phone-m5-"));
+  const prevData = process.env.POSTCARD_VM_DATA;
+  process.env.POSTCARD_VM_DATA = tempDir;
+
+  const guestApi = createGuestApi();
+  const server = createServer(guestApi);
+  server.on("upgrade", (req, socket) => {
+    if (!guestApi.handlePhoneUpgrade(req, socket)) socket.destroy();
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = server.address().port;
+
+  try {
+    const pairRes = await fetch(`http://127.0.0.1:${port}/api/phone/pair`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ scope: "SCOPE_ADMIN", role: "workbench" }),
+    });
+    const pair = await pairRes.json();
+    assert.equal(pair.role, "workbench");
+
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/ws/phone?sessionId=${pair.sessionId}`);
+    await new Promise((resolve) => ws.addEventListener("open", resolve, { once: true }));
+
+    // Send a reverse display frame from the phone
+    ws.send(JSON.stringify({
+      v: 1,
+      ts: Date.now(),
+      channel: "telemetry",
+      type: "REVERSE_FRAME",
+      payload: { dataUrl: "data:image/png;base64,iVBORw0KGgo=" },
+    }));
+
+    // Trigger an MCP approval gate and approve it from the phone WebSocket
+    ws.addEventListener("message", (event) => {
+      const msg = JSON.parse(String(event.data));
+      if (msg.type === "MCP_GATE_REQUEST") {
+        ws.send(JSON.stringify({
+          v: 1,
+          ts: Date.now(),
+          channel: "seneschal",
+          type: "MCP_APPROVE",
+          payload: { gateId: msg.payload.gateId, approved: true },
+        }));
+      }
+    });
+
+    const gateRes = await fetch(`http://127.0.0.1:${port}/api/phone/mcp-gate`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ tool: "guest_fork_card", cardId: "linux", summary: "Fork linux" }),
+    });
+    const gate = await gateRes.json();
+    assert.equal(gate.approved, true);
+    assert.equal(gate.reason, "phone-decision");
+
+    const framesRes = await fetch(`http://127.0.0.1:${port}/api/phone/reverse-frames`);
+    const frames = await framesRes.json();
+    assert.equal(frames.frames[pair.sessionId].role, "workbench");
+    assert.match(frames.frames[pair.sessionId].dataUrl, /^data:image\/png/);
+
+    ws.close();
+    await new Promise((resolve) => ws.addEventListener("close", resolve, { once: true }));
+  } finally {
+    server.closeAllConnections?.();
+    if (server.listening) await new Promise((resolve) => server.close(() => resolve()));
+    if (prevData === undefined) delete process.env.POSTCARD_VM_DATA;
+    else process.env.POSTCARD_VM_DATA = prevData;
+    await rm(tempDir, { recursive: true, force: true });
+  }
+});

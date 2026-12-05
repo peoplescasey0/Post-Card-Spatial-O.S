@@ -30,19 +30,24 @@ export function computeHapticDetent(accumulatedDeltaPx: number, stepPx = 48): { 
   return { snapped: false, remainder: accumulatedDeltaPx };
 }
 
+export type PocketNodeController = {
+  handleIncomingEnvelope: (msg: { type?: string; cardId?: string; payload?: Record<string, unknown> }) => void;
+};
+
 export function initPocketNodeOverlay(options: {
   getSelectedCardId: () => string;
   sendPhoneEnvelope: (envelope: { channel: string; type: string; cardId?: string; payload?: Record<string, unknown> }) => void;
   onLocalLockdownToggle: () => void;
   onStatusToast: (msg: string) => void;
-}): void {
-  if (typeof document === "undefined") return;
+}): PocketNodeController {
+  const noop: PocketNodeController = { handleIncomingEnvelope: () => undefined };
+  if (typeof document === "undefined") return noop;
   const params = new URLSearchParams(window.location.search);
   const isPocketMode = params.has("phoneSession") || params.get("pocket") === "1";
   const deck = document.getElementById("pocket-deck");
-  if (!deck) return;
+  if (!deck) return noop;
   deck.hidden = !isPocketMode;
-  if (!isPocketMode) return;
+  if (!isPocketMode) return noop;
 
   const trackpad = document.getElementById("pocket-trackpad");
   const stylusStatus = document.getElementById("pocket-stylus-status");
@@ -51,6 +56,15 @@ export function initPocketNodeOverlay(options: {
   const clipInput = document.getElementById("pocket-clip-input") as HTMLInputElement | null;
   const clipInjectBtn = document.getElementById("pocket-clip-inject");
   const lockdownBtn = document.getElementById("pocket-lockdown-btn");
+  const seneschalInput = document.getElementById("pocket-seneschal-input") as HTMLInputElement | null;
+  const seneschalSend = document.getElementById("pocket-seneschal-send");
+  const visionBtn = document.getElementById("pocket-vision-btn");
+  const mcpGateBox = document.getElementById("pocket-mcp-gate");
+  const mcpGateText = document.getElementById("pocket-mcp-gate-text");
+  const mcpApproveBtn = document.getElementById("pocket-mcp-approve");
+  const mcpDenyBtn = document.getElementById("pocket-mcp-deny");
+  const serialTicker = document.getElementById("pocket-serial-ticker");
+  let pendingGateId = "";
 
   let lastX = 0;
   let dragging = false;
@@ -178,4 +192,67 @@ export function initPocketNodeOverlay(options: {
   };
   window.visualViewport?.addEventListener("resize", syncFoldableLayout);
   syncFoldableLayout();
+
+  const askSeneschal = (promptText: string) => {
+    const clean = promptText.trim();
+    if (!clean) return;
+    const cardId = options.getSelectedCardId();
+    void fetch("/api/guest/butler-chat", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ prompt: clean, model: "auto", cardId }),
+    })
+      .then((res) => res.json())
+      .then((data: { reply?: string; error?: string }) => {
+        options.onStatusToast(data.reply || data.error || `Sent "${clean}" to Seneschal.`);
+      })
+      .catch(() => options.onStatusToast("Seneschal unavailable."));
+  };
+
+  seneschalSend?.addEventListener("click", () => {
+    askSeneschal(seneschalInput?.value ?? "");
+    if (seneschalInput) seneschalInput.value = "";
+  });
+
+  visionBtn?.addEventListener("click", () => {
+    const cardId = options.getSelectedCardId();
+    void fetch(`/api/guest/stderr?cardId=${encodeURIComponent(cardId)}`)
+      .then((res) => res.json())
+      .then((data: { stderr?: string; serialOutput?: string; phase?: string }) => {
+        const snippet = (data.serialOutput || data.stderr || `Card ${cardId} is ${data.phase ?? "offline"}.`).slice(-180);
+        askSeneschal(`Summarize this card state and any errors: ${snippet}`);
+      })
+      .catch(() => options.onStatusToast("Could not inspect card output."));
+  });
+
+  const decideGate = (approved: boolean) => {
+    if (!pendingGateId) return;
+    options.sendPhoneEnvelope({
+      channel: "seneschal",
+      type: "MCP_APPROVE",
+      cardId: options.getSelectedCardId(),
+      payload: { gateId: pendingGateId, approved },
+    });
+    pendingGateId = "";
+    if (mcpGateBox) mcpGateBox.hidden = true;
+  };
+  mcpApproveBtn?.addEventListener("click", () => decideGate(true));
+  mcpDenyBtn?.addEventListener("click", () => decideGate(false));
+
+  return {
+    handleIncomingEnvelope: (msg) => {
+      if (msg.type === "MCP_GATE_REQUEST" && typeof msg.payload?.gateId === "string") {
+        pendingGateId = msg.payload.gateId;
+        if (mcpGateText) {
+          mcpGateText.textContent = `MCP Gate: ${String(msg.payload.tool ?? "action")} — ${String(msg.payload.summary ?? "")}`;
+        }
+        if (mcpGateBox) mcpGateBox.hidden = false;
+        if (typeof navigator !== "undefined" && typeof navigator.vibrate === "function") {
+          navigator.vibrate([18, 30, 18]);
+        }
+      } else if (msg.type === "SERIAL_RAW" && serialTicker) {
+        serialTicker.textContent = `[COM1 ${msg.cardId ?? ""}] $ ${String(msg.payload?.command ?? "")} → ${String(msg.payload?.output ?? "").slice(0, 120)}`;
+      }
+    },
+  };
 }

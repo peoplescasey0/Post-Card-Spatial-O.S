@@ -1450,6 +1450,17 @@
         <input id="pocket-clip-input" type="text" placeholder="OTP code, SSH key, or snippet…" style="flex:1;min-width:120px;padding:7px 10px;border-radius:6px;border:1px solid rgba(148,173,210,0.3);background:#0c1322;color:#eef3ff;" />
         <button class="mode-pill" id="pocket-clip-inject" type="button">⚡ Inject</button>
       </div>
+      <div class="pocket-row">
+        <input id="pocket-seneschal-input" type="text" placeholder="Ask Seneschal from your phone…" style="flex:1;min-width:120px;padding:7px 10px;border-radius:6px;border:1px solid rgba(148,173,210,0.3);background:#0c1322;color:#eef3ff;" />
+        <button class="mode-pill" id="pocket-seneschal-send" type="button">🎩 Ask</button>
+        <button class="mode-pill" id="pocket-vision-btn" type="button">👁 Inspect</button>
+      </div>
+      <div id="pocket-mcp-gate" hidden class="pocket-row" style="padding:8px;border:1px solid rgba(255,184,28,0.5);border-radius:8px;background:rgba(40,28,10,0.6);">
+        <span id="pocket-mcp-gate-text" style="flex:1;font-size:12px;"></span>
+        <button class="mode-pill" id="pocket-mcp-approve" type="button">✓ Approve</button>
+        <button class="mode-pill" id="pocket-mcp-deny" type="button">✕ Deny</button>
+      </div>
+      <small id="pocket-serial-ticker" style="color:#8ea1c2;font-family:'DM Mono',monospace;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;"></small>
     </section>
     <script type="module" src="/src/main.ts"></script>
   </body>

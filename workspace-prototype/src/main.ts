@@ -9426,6 +9426,7 @@ if (typeof navigator !== "undefined" && "serviceWorker" in navigator) {
 
 function initPhoneWsBridge(): void {
   let activePhoneWs: WebSocket | null = null;
+  let pocketController: ReturnType<typeof initPocketNodeOverlay> | null = null;
   try {
     const params = new URLSearchParams(window.location.search);
     const phoneSession = params.get("phoneSession");
@@ -9442,11 +9443,13 @@ function initPhoneWsBridge(): void {
       activePhoneWs = ws;
       ws.onmessage = (event) => {
         try {
-          const msg = JSON.parse(String(event.data)) as { type?: string; payload?: Record<string, unknown> };
+          const msg = JSON.parse(String(event.data)) as { type?: string; cardId?: string; payload?: Record<string, unknown> };
           if (msg.type === "TURNTABLE_IMPULSE" && typeof msg.payload?.vx === "number") {
             targetTurntableAngle += msg.payload.vx * 0.004;
           } else if (msg.type === "LOCKDOWN_SET") {
             setRoomSecurityMode(msg.payload?.enabled ? "lockdown" : "open", true);
+          } else {
+            pocketController?.handleIncomingEnvelope(msg);
           }
         } catch {
           // Ignore malformed envelopes.
@@ -9457,7 +9460,7 @@ function initPhoneWsBridge(): void {
     // Ignore when WebSocket is unavailable.
   }
 
-  initPocketNodeOverlay({
+  pocketController = initPocketNodeOverlay({
     getSelectedCardId: () => selectedCard?.id ?? cards[0]?.id ?? "linux",
     sendPhoneEnvelope: (envelope) => {
       if (activePhoneWs && activePhoneWs.readyState === WebSocket.OPEN) {

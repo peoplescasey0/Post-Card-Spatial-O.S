@@ -55,13 +55,13 @@ $usbDisks = Get-Disk | Where-Object { $_.BusType -eq 'USB' }
 if (-not $usbDisks) {
     Write-Host "[!] No USB flash drives detected!" -ForegroundColor Red
     Write-Host "    All currently detected physical drives on this machine:" -ForegroundColor Yellow
-    Get-Disk | Format-Table Number, FriendlyName, OperationalStatus, TotalSize, PartitionStyle, BusType -AutoSize
+    Get-Disk | Format-Table Number, FriendlyName, OperationalStatus, @{Label="Size (GB)"; Expression={[math]::Round($_.Size / 1GB, 2)}}, PartitionStyle, BusType -AutoSize
     Write-Host "Please insert a USB flash drive and run this script again." -ForegroundColor Yellow
     return
 }
 
 Write-Host "Detected USB Flash Drive(s):" -ForegroundColor Green
-$usbDisks | Format-Table Number, FriendlyName, OperationalStatus, @{Label="Size (GB)"; Expression={[math]::Round($_.TotalSize / 1GB, 2)}}, PartitionStyle -AutoSize
+$usbDisks | Format-Table Number, FriendlyName, OperationalStatus, @{Label="Size (GB)"; Expression={[math]::Round($_.Size / 1GB, 2)}}, PartitionStyle -AutoSize
 
 if ($DiskNumber -lt 0) {
     if ($usbDisks.Count -eq 1) {
@@ -105,10 +105,21 @@ if (-not $Force) {
 Write-Host ""
 Write-Host "[1/4] Wiping disk structure and partition table on Disk $DiskNumber..." -ForegroundColor Yellow
 Clear-Disk -Number $DiskNumber -RemoveData -RemoveOEM -Confirm:$false
-Initialize-Disk -Number $DiskNumber -PartitionStyle GPT
+$diskAfterClear = Get-Disk -Number $DiskNumber
+if ($diskAfterClear.PartitionStyle -eq 'RAW') {
+    Initialize-Disk -Number $DiskNumber -PartitionStyle GPT
+} elseif ($diskAfterClear.PartitionStyle -ne 'GPT') {
+    Set-Disk -Number $DiskNumber -PartitionStyle GPT
+}
 
 Write-Host "[2/4] Creating EFI System Partition (FAT32, Label: POSTCARD_OS)..." -ForegroundColor Yellow
-$part = New-Partition -DiskNumber $DiskNumber -UseMaximumSize -AssignDriveLetter
+$maxFat32Size = 31GB
+$diskAfterInit = Get-Disk -Number $DiskNumber
+if ($diskAfterInit.LargestFreeExtent -gt $maxFat32Size) {
+    $part = New-Partition -DiskNumber $DiskNumber -Size $maxFat32Size -AssignDriveLetter
+} else {
+    $part = New-Partition -DiskNumber $DiskNumber -UseMaximumSize -AssignDriveLetter
+}
 $vol = Format-Volume -Partition $part -FileSystem FAT32 -NewFileSystemLabel "POSTCARD_OS" -Confirm:$false
 
 $driveLetter = $part.DriveLetter + ":"
